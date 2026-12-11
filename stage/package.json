@@ -15,7 +15,7 @@
     "qa": "node scripts/qa.mjs"
   },
   "dependencies": {
-    "ws": "^8.22.2"
+    "ws": "^8.23.0"
   },
   "devDependencies": {
     "playwright-core": "^1.56.0",
