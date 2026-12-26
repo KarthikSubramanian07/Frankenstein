@@ -10,17 +10,17 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@remotion/bundler": "4.0.542",
-    "@remotion/cli": "4.0.542",
-    "@remotion/google-fonts": "4.0.542",
-    "@remotion/renderer": "4.0.542",
+    "@remotion/bundler": "4.0.551",
+    "@remotion/cli": "4.0.551",
+    "@remotion/google-fonts": "4.0.551",
+    "@remotion/renderer": "4.0.551",
     "react": "19.3.1",
     "react-dom": "19.3.1",
-    "remotion": "4.0.542"
+    "remotion": "4.0.551"
   },
   "devDependencies": {
-    "@types/react": "19.3.0",
-    "typescript": "7.0.2"
+    "@types/react": "19.3.4",
+    "typescript": "7.1.2"
   },
   "overrides": {
     "zod": "4.6.6"
