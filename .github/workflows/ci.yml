@@ -28,7 +28,7 @@ jobs:
           cache: pip
           cache-dependency-path: requirements-dev.txt
       - name: Install
-        run: python -m pip install -q jsonschema python-dotenv pytest
+        run: python -m pip install -q -r requirements-dev.txt
       - name: Fixtures are deterministic
         run: |
           python contracts/make_fixtures.py
@@ -37,6 +37,37 @@ jobs:
         run: python contracts/validate.py
       - name: Tests (no network, no API keys)
         run: python -m pytest -q contracts/tests crew/tests -m "not live"
+      # Tests that need the private answer key or the pinned toolchain's container skip and say so.
+      - name: Lab tests that need neither the answer key nor the container
+        run: python -m pytest -q lab/tests -rs
+
+  node:
+    name: Stage and phone player (Node)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: |
+            stage/package-lock.json
+            creature/phone/package-lock.json
+      - name: Stage (install, tests, type check and build)
+        working-directory: stage
+        run: |
+          npm ci --no-audit --no-fund
+          npm test
+          npm run build
+      - name: Phone player (install, tests, core and QR files)
+        working-directory: creature/phone
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          node --test
+          npm run prepare:core
 
   bench:
     name: bench (apt arm-none-eabi-gcc)
@@ -56,7 +87,7 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends gcc-arm-none-eabi binutils-arm-none-eabi
           arm-none-eabi-gcc --version | head -1
-          python -m pip install -q jsonschema python-dotenv pytest
+          python -m pip install -q -r requirements-dev.txt
       # These bench tests check the referee's linter, error paths, schemas, manifest and anonymisation.
       # None of them depend on the exact bytes GCC emits, so they must pass with any arm-none-eabi-gcc.
       - name: Bench tests that do not depend on exact codegen
