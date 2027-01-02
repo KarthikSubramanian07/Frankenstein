@@ -11,6 +11,8 @@ from crew.checker import Checker
 from crew.digger import Digger, attempt_budget
 from crew.events import EventLog
 from crew.library import Library
+from crew.llm import LLMError
+from crew.referee import RefereeError
 from crew.target import Target
 
 from .fakes import (BASE_MODEL, ESC_MODEL, FakeLLM, ScriptedReferee, check, claim, offline_config, prose,
@@ -265,3 +267,77 @@ def test_draft_skipped_for_small_functions(tmp_path):
     out = rig.dig()
     assert not out.draft_used
     assert "DRAFT" not in rig.llm.calls[0]["messages"][1]["content"]
+
+
+WORSE = "int {fn}(int a, int b)\n{{\n    return a - b;\n}}"
+FAKE = "int {fn}(int a)\n{{\n    volatile int t = a;\n    return t;\n}}"
+
+
+def _only(rig, *templates):
+    rig.referee.by_src = {rig.src(t): "MATCH" for t in templates}
+    return rig
+
+
+def test_match_on_the_turn_that_spends_the_function_budget_is_claimed(tmp_path):
+    rig = Rig(tmp_path, lambda fn: [check(GOOD.format(fn=fn)), claim()], ScriptedReferee(default="MATCH"), max_usd=0.0005)
+    out = rig.dig()  # one call costs 0.001, so the model never gets the turn to claim
+    assert len(rig.llm.calls) == 1 and out.status == "matched" and out.src == rig.src(GOOD)
+    assert rig.verdicts()[-1]["claim_was_true"] is True and "fn.abandoned" not in rig.types()
+
+
+def test_match_before_a_model_error_is_claimed(tmp_path):
+    def script(fn):
+        def reply(messages, model):
+            if len(messages) == 2:
+                return check(GOOD.format(fn=fn))
+            raise LLMError("HTTP 400: bad request")
+        return reply
+
+    rig = Rig(tmp_path, script, ScriptedReferee(default="MATCH"))
+    out = rig.dig()
+    assert out.status == "matched" and out.src == rig.src(GOOD)
+
+
+def test_match_followed_by_a_worse_edit_is_claimed(tmp_path):
+    rig = _only(Rig(tmp_path, lambda fn: [check(GOOD.format(fn=fn)), check(WORSE.format(fn=fn))]), GOOD)
+    out = rig.dig()
+    assert out.status == "matched" and out.src == rig.src(GOOD) and len(rig.llm.calls) == 2
+    made = [e["payload"]["attempt"] for e in rig.events if e["type"] == "claim.made"]
+    assert made == [1] and rig.checker.false_claims == 0
+
+
+def test_second_match_still_counts_when_the_first_is_a_fake(tmp_path):
+    rig = _only(Rig(tmp_path, lambda fn: [check(FAKE.format(fn=fn)), check(GOOD.format(fn=fn))]), FAKE, GOOD)
+    out = rig.dig()
+    assert out.status == "matched" and out.src == rig.src(GOOD)
+
+
+def test_a_source_the_checker_refused_is_not_claimed_again(tmp_path):
+    rig = _only(Rig(tmp_path, lambda fn: [check(FAKE.format(fn=fn)), claim()] + [check(FAKE.format(fn=fn))] * 20), FAKE)
+    out = rig.dig()
+    assert out.status == "abandoned" and out.attempts == rig.budget
+    assert rig.checker.fakematches_rejected == 1 and rig.types().count("claim.made") == 1
+
+
+@pytest.mark.parametrize("arguments", ["[]", "null", '"src"', '{"src": 5}', '{"src": "int f;", "claim": true, "claim_text": 7}'])
+def test_tool_arguments_of_the_wrong_shape_cost_an_attempt_not_the_run(tmp_path, arguments):
+    odd = {"role": "assistant", "content": None,
+           "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "referee_check", "arguments": arguments}}]}
+    rig = _only(Rig(tmp_path, lambda fn: [odd, check(GOOD.format(fn=fn)), claim()]), GOOD)
+    out = rig.dig()
+    assert out.status == "matched" and out.attempts == 2
+
+
+def test_referee_error_fails_the_function_but_keeps_an_earlier_match(tmp_path):
+    class Flaky(ScriptedReferee):
+        def check(self, fn, src):
+            if src == WORSE.format(fn=fn):
+                raise RefereeError("referee unreachable")
+            return super().check(fn, src)
+
+    rig = Rig(tmp_path / "a", lambda fn: [check(WORSE.format(fn=fn))], Flaky(default="MATCH"))
+    out = rig.dig()
+    assert out.status == "failed" and "referee unreachable" in out.error and rig.types()[-1] == "fn.abandoned"
+    assert "referee unreachable" in rig.events[-1]["payload"]["error"]
+    rig = Rig(tmp_path / "b", lambda fn: [check(GOOD.format(fn=fn)), check(WORSE.format(fn=fn))], Flaky(default="MATCH"))
+    assert rig.dig().status == "matched"
