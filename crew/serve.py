@@ -3,7 +3,7 @@
     python -m crew.serve --port 7111          # real: each job is a one-function recovery in its own run dir
     python -m crew.serve --port 7111 --mock   # fixture-backed, instant, for building against
 
-POST /jobs {"fn": "fn_08000A1C", "max_usd": 1.5} -> {"job_id": "j_1", "run_id": "r_asi_01"}
+POST /jobs {"fn": "fn_08000A1C", "max_usd": 1.5} -> {"job_id": "j_1", "run_id": "r_asi_01", "fn": "fn_08000A1C"}
 POST /jobs {"query": "bring back Doomguy's face"} -> SubQ Snap routes the words to a function, then starts the job
 POST /route {"query": "...", "k": 5} -> candidate functions with probabilities (inferred)
 GET  /jobs/{job_id}   GET /status   GET /names/{fn}   GET /health
@@ -12,10 +12,12 @@ Names are always marked inferred: true. Nothing is reported matched without a Ch
 Anyone in ASI:One can reach this API through the agent, so spending is capped here, not in the agent: at most
 CREW_MAX_JOBS jobs at once (default 3), and CREW_HOURLY_USD (default $5) across every job and route in any rolling
 hour. A job reserves its whole budget when it starts and settles to its real cost when it ends. Over a cap: 429.
+An id that is not one of the game's functions: 404, and nothing is reserved.
 """
 from __future__ import annotations
 
 import argparse
+import functools
 import itertools
 import json
 import math
@@ -27,12 +29,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .config import ROOT, Config
 from .httpguard import cross_site_error
+from .run import Run, new_run_id, parser
 
 FIX = ROOT / "contracts" / "fixtures"
 MAX_BODY = 256 * 1024
 FN_ID = re.compile(r"fn_[0-9A-F]{8}")  # contracts: ^fn_[0-9A-F]{8}$
 MAX_QUERY = 200  # characters kept; the router quotes the query inside every Snap question
 MAX_QUERY_IN = 2000  # longer than this is not a request, it is a payload (400)
+RUN_PREFIX = "r_asi_"
 JOB_BUDGET_FACTOR = 1.2  # a job's run budget is max_usd * 1.2 (see _real_job)
 ROUTE_RESERVE_USD = 0.25  # held while a route runs; settled to the measured Snap cost
 CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
@@ -40,6 +44,10 @@ CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069
 
 class SpendCapError(RuntimeError):
     """A request that would pass the concurrent-job or hourly spend cap (HTTP 429)."""
+
+
+class UnknownFunctionError(LookupError):
+    """A well-formed id that is not a game function in the manifest (HTTP 404)."""
 
 
 class SpendGuard:
@@ -102,15 +110,24 @@ class Jobs:
         self.mock = mock
         self.live_jobs = live_jobs  # ASI:One jobs become runs/live, so the Stage shows them
         self.jobs: dict[str, dict] = {}
-        self.ids = itertools.count(1)
+        # runs/ outlives this process: continue after the last job's run, never into its folder
+        self.ids = itertools.count(int(new_run_id(cfg.runs_dir, RUN_PREFIX).removeprefix(RUN_PREFIX)))
         self.lock = threading.Lock()
         self.route_lock = threading.Lock()  # one route at a time: bounds Snap load and makes its cost measurable
         self.guard = SpendGuard.from_env()
 
     # -------------------------------------------------- jobs
+    @functools.cached_property
+    def target(self):
+        from .target import Target
+
+        return Target(self.cfg)
+
     def start(self, fn: str, max_usd: float, *, route: dict | None = None, live: bool = False) -> dict:
+        if not self.mock and self.target.fns.get(fn, {}).get("scope") != "game":
+            raise UnknownFunctionError(f"{fn} is not a game function")
         n = next(self.ids)
-        job_id, run_id = f"j_{n}", f"r_asi_{n:02d}"
+        job_id, run_id = f"j_{n}", f"{RUN_PREFIX}{n:02d}"
         self.guard.reserve(job_id, round(max_usd * JOB_BUDGET_FACTOR, 4))  # raises SpendCapError (429)
         job = {"job_id": job_id, "run_id": run_id, "fn": fn, "status": "running", "attempts": 0, "best_pct": 0.0,
                "cost_usd": 0.0, "src_path": None, "false_claims": 0, "started": time.time(),
@@ -121,7 +138,7 @@ class Jobs:
             threading.Thread(target=self._mock_job, args=(job,), daemon=True).start()
         else:
             threading.Thread(target=self._real_job, args=(job, max_usd), daemon=True).start()
-        return {"job_id": job_id, "run_id": run_id}
+        return {"job_id": job_id, "run_id": run_id, "fn": fn}
 
     def _mock_job(self, job: dict) -> None:
         for k, pct in enumerate((61.5, 88.0, 100.0), start=1):
@@ -132,8 +149,6 @@ class Jobs:
         self.guard.settle(job["job_id"], job["cost_usd"])
 
     def _real_job(self, job: dict, max_usd: float) -> None:
-        from .run import Run, parser
-
         argv = ["--fns", job["fn"], "--diggers", "1", "--run-id", job["run_id"],
                 "--library", "on", "--label", f"asi:one job {job['job_id']}", "--max-usd-per-fn", str(max_usd)]
         if job.get("route"):
@@ -142,22 +157,25 @@ class Jobs:
             argv += ["--live"]  # the Stage shows this job as it happens (the ASI:One beat of the demo)
         args = parser().parse_args(argv)
         args.budget_usd = max_usd * JOB_BUDGET_FACTOR
-        settled = None
+        settled = 0.0  # setting a run up costs nothing; once it works, a crash keeps the full reservation
         try:
             r = Run(self.cfg, args)
+            settled = None
             job["_run"] = r
             m = r.go()
             out = r.outcomes[0] if r.outcomes else None
             job.update(attempts=out.attempts if out else 0, best_pct=out.best_pct if out else 0.0,
                        cost_usd=round(m["cost_usd"], 4), false_claims=m["false_claims_caught"],
-                       status="matched" if m["matched"] else "abandoned",
+                       status="matched" if m["matched"] else "failed" if out and out.error else "abandoned",
                        src_path=f"runs/{job['run_id']}/recovered/{job['fn']}.c" if m["matched"] else None)
+            if job["status"] == "failed":
+                job["error"] = out.error
             settled = job["cost_usd"]
         except Exception as e:
             job.update(status="failed", error=str(e)[:300])
         finally:
             job.pop("_run", None)
-            self.guard.settle(job["job_id"], settled)  # a crashed job keeps its full reservation
+            self.guard.settle(job["job_id"], settled)
 
     def route(self, query: str, k: int = 5) -> dict:
         if self.mock:
@@ -165,16 +183,13 @@ class Jobs:
             return {"query": query, "fns": [n["fn"] for n in names], "p": {n["fn"]: 0.5 for n in names},
                     "inferred": True, "basis": "fixture (mock)", "fixture": True, "latency_ms": 0}
         from . import snap
-        from .target import Target
 
-        if not hasattr(self, "_target"):
-            self._target = Target(self.cfg)
         key = f"route_{time.time_ns()}"
         with self.route_lock:
             self.guard.reserve(key, ROUTE_RESERVE_USD, job=False)  # raises SpendCapError (429)
             before = snap.STATS["by_op"].get("route", {}).get("input_tokens", 0)
             try:
-                return snap.route(self.cfg, self._target, query, k=max(1, min(10, k)))
+                return snap.route(self.cfg, self.target, query, k=max(1, min(10, k)))
             finally:
                 used = snap.STATS["by_op"].get("route", {}).get("input_tokens", 0) - before
                 self.guard.settle(key, used * snap.SNAP_PRICE_IN)
@@ -351,6 +366,8 @@ def make_handler(jobs: Jobs):
             rt = {k: routed.get(k) for k in ("query", "fns", "p", "basis", "latency_ms")} if routed else None
             try:
                 started = jobs.start(fn, max_usd, route=rt, live=bool(body.get("live")))
+            except UnknownFunctionError as e:
+                return self._send(404, {"error": str(e)})
             except SpendCapError as e:
                 return self._send(429, {"error": str(e)})
             self._send(200, {**started, "route": routed} if routed else started)

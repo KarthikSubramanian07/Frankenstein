@@ -59,7 +59,9 @@ class Run:
         cfg.runs_dir.mkdir(parents=True, exist_ok=True)
         self.run_id = args.run_id or new_run_id(cfg.runs_dir)
         self.dir = cfg.runs_dir / self.run_id
-        (self.dir / "recovered").mkdir(parents=True, exist_ok=True)
+        # exist_ok=False: events.jsonl is append-only, so a second run in the same folder would mix two runs.
+        # Only recovered/ has to be new; runs/<id>/types.h may be waiting there from the Cartographer.
+        (self.dir / "recovered").mkdir(parents=True, exist_ok=False)
         self.log = EventLog(self.dir, self.run_id)
         self.usage = Usage()
         self.llm = LLM(cfg, self.usage)

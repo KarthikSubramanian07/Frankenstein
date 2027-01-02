@@ -148,9 +148,11 @@ def is_words_recover(text: str) -> bool:
 
 
 def answer_recover(fn: str) -> str:
-    job = _http("POST", f"{CREW_URL}/jobs", {"fn": fn, "max_usd": 1.5})
+    job = _http("POST", f"{CREW_URL}/jobs", {"fn": fn, "max_usd": 1.5}, errors=True)
     if job is None:
         return f"The crew (the agents that write the code) isn't reachable right now, so I can't start a recovery of `{fn}`. Try again shortly."
+    if "error" in job:
+        return f"The crew turned that request down: {job['error']}. Nothing was started."
     return _finish_job(fn, job)
 
 

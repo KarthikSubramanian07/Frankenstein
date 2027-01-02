@@ -236,6 +236,17 @@ def test_live_symlink_switches_atomically(crew):
     assert r3.run_id == "r03" and os.readlink(live) == "r02"
 
 
+def test_a_finished_run_is_never_appended_to(crew):
+    argv = ("--limit", "1", "--diggers", "1", "--library", "off", "--run-id", "mine")
+    (crew.cfg.runs_dir / "mine").mkdir(parents=True)
+    (crew.cfg.runs_dir / "mine" / "types.h").write_text("")  # the Cartographer may have written this first
+    r, _, _ = crew(*argv)
+    before = (r.dir / "events.jsonl").read_bytes()
+    with pytest.raises(FileExistsError):
+        crew(*argv)
+    assert (r.dir / "events.jsonl").read_bytes() == before
+
+
 def test_run_ids_increment(crew):
     from crew.run import new_run_id
     runs = crew.cfg.runs_dir
