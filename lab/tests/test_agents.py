@@ -1,5 +1,5 @@
 """Chat answers of the Frankenstein Referee agent, offline: answer() is pure and needs no uagents.
-Check and prove use the referee, so the frank-lab container must be running."""
+Tests that compile take `lab_container` and skip when the frank-lab container is not running."""
 from lab.agents.frankenstein_agent import MAX_MSG_BYTES, answer, respond
 
 FN = "fn_0801B724"
@@ -18,13 +18,13 @@ def test_candidates_lists_function_ids():
     assert "Smallest functions" in reply and "`fn_" in reply
 
 
-def test_check_match_has_card():
+def test_check_match_has_card(lab_container):
     text, card = respond(ask_check("return 0;"))
     assert "**MATCH**" in text.splitlines()[0] and FN in text.splitlines()[0]
     assert card["root"]["children"][0] == {"type": "badge", "label": "MATCH", "variant": "success"}
 
 
-def test_check_rejected_shows_first_difference():
+def test_check_rejected_shows_first_difference(lab_container):
     text, card = respond(ask_check("return 1;"))
     assert "**REJECTED**" in text.splitlines()[0]
     assert "expected  movs\tr0, #0" in text and "produced  movs\tr0, #1" in text
@@ -75,7 +75,7 @@ def fake_crew(monkeypatch, src_file, posted):
     monkeypatch.setattr(fa, "_http", http)
 
 
-def test_plain_words_recovery_forwards_query_and_reverifies(monkeypatch, tmp_path):
+def test_plain_words_recovery_forwards_query_and_reverifies(monkeypatch, tmp_path, lab_container):
     src = tmp_path / f"{FN}.c"
     src.write_text(f"int {FN}(const void *e){{ (void)e; return 1; }}\n")  # crew says matched; the referee disagrees
     posted = []

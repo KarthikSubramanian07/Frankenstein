@@ -13,7 +13,7 @@ pytestmark = [pytest.mark.integration, pytest.mark.skipif(
 
 
 @pytest.fixture(scope="module")
-def referee():
+def referee(lab_container):
     return Referee("voxelburg")
 
 
