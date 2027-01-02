@@ -6,8 +6,11 @@ from __future__ import annotations
 import hashlib
 import re
 import threading
+from concurrent.futures import ThreadPoolExecutor, wait
 
 from .events import EventLog
+
+REVIEW_TIMEOUT_S = 25  # how long a MATCH waits for the two labs
 
 VOLATILE = re.compile(r"\bvolatile\b")
 CAST = re.compile(r"\(\s*(unsigned|signed|u8|u16|u32|s8|s16|s32|int|short|char|long)\s*\**\s*\)")
@@ -81,20 +84,23 @@ class Checker:
             return self._reject("cast chains with no type reason", evidence)
         # Two labs, in parallel (no added latency): SubQ Snap and Gemini. The referee already proved the bytes;
         # these judge what bytes can't. Reject when Snap is sure, when both labs flag it, or Gemini is near-certain.
-        from concurrent.futures import ThreadPoolExecutor
-
         jobs = {}
-        with ThreadPoolExecutor(max_workers=2) as ex:
-            if self.snap_review is not None:
-                jobs["snap"] = ex.submit(self.snap_review, asm, src, ctx)
-            if self.second_review is not None:
-                jobs["gemini"] = ex.submit(self.second_review, asm, src)
-            res = {}
-            for k, f in jobs.items():
-                try:
-                    res[k] = f.result(timeout=25)
-                except Exception as e:  # advisory: the referee is the floor
-                    evidence[f"{k}_error"] = str(e)[:200]
+        ex = ThreadPoolExecutor(max_workers=2, thread_name_prefix="review")
+        if self.snap_review is not None:
+            jobs["snap"] = ex.submit(self.snap_review, asm, src, ctx)
+        if self.second_review is not None:
+            jobs["gemini"] = ex.submit(self.second_review, asm, src)
+        ex.shutdown(wait=False)  # a `with` block would wait for a slow reviewer and then ignore its answer
+        done, _ = wait(jobs.values(), timeout=REVIEW_TIMEOUT_S)  # one deadline for both
+        res = {}
+        for k, f in jobs.items():
+            if f not in done:
+                evidence[f"{k}_error"] = f"no answer within {REVIEW_TIMEOUT_S} s"
+                continue
+            try:
+                res[k] = f.result()
+            except Exception as e:  # advisory: the referee is the floor
+                evidence[f"{k}_error"] = str(e)[:200]
         if "snap" in res:
             r = res["snap"]
             self.snap_reviews += 1
