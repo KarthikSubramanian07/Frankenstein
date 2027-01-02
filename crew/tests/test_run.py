@@ -8,13 +8,15 @@ from __future__ import annotations
 import collections
 import json
 import os
+import threading
+import time
 
 import pytest
 
 from crew import run as crew_run
 from crew.referee import MockReferee
 
-from .fakes import FakeLLM, CrewPolicy, offline_config, read_events, schema_errors
+from .fakes import FakeLLM, CrewPolicy, check, offline_config, read_events, schema_errors
 
 CREW_EVENTS = {"run.started", "fn.claimed", "attempt.submitted", "verdict", "claim.made", "fn.matched",
                "fn.abandoned", "idiom.learned", "idiom.used", "metric.tick", "narration", "run.finished"}
@@ -110,6 +112,37 @@ def test_label_when_only_the_referee_is_mock(crew, monkeypatch):
     assert m["label"].endswith("(mock referee)") and "(fixture target)" not in m["label"]
     assert m["fixture"] is True and m["fixture_target"] is False
     assert schema_errors(r.dir / "metrics.json") == []
+
+
+def test_lab_mock_over_http_is_recorded_as_a_mock(crew, monkeypatch):
+    from http.server import ThreadingHTTPServer
+
+    from lab.referee.__main__ import make_handler
+
+    monkeypatch.setenv("FRANK_MANIFEST", "crew/bench/out/manifest.json")
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(None, True))
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+    crew.cfg.referee_url = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        r, m, _ = crew("--limit", "1", "--diggers", "1", "--library", "off",
+                       policy=lambda messages, model: check("/* MATCH */ int f(void) { return 1; }"))
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert m["matched"] == 1  # the fixture says MATCH to anything that contains the word
+    assert m["referee"] == "mock" and m["fixture"] is True and "(mock referee)" in m["label"]
+    started = read_events(r.dir / "events.jsonl")[0]["payload"]
+    assert started["referee"] == "mock"
+
+
+def test_unreachable_referee_stops_before_the_run_starts(crew, monkeypatch):
+    from crew import referee
+
+    monkeypatch.setattr(referee.time, "sleep", lambda s: None)
+    crew.cfg.referee_url = "http://127.0.0.1:9"
+    with pytest.raises(referee.RefereeError):
+        crew("--limit", "1")
+    assert not crew.cfg.runs_dir.exists()
 
 
 def test_budget_cap_stops_claiming(crew):

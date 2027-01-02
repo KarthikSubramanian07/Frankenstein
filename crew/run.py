@@ -52,6 +52,7 @@ class Run:
         self.cfg = cfg
         self.args = args
         self.referee = make_referee(cfg.referee_url)
+        self.referee.kind  # asks /health: an unreachable referee stops here, before a run directory or a paid call
         if getattr(args, "no_align", False) and hasattr(self.referee, "aligner"):
             self.referee.aligner = None  # ablation: positional feedback only
         self.target = Target(cfg, self.referee)
