@@ -11,7 +11,7 @@ SECRET = "/work/lab/secrets/names.json"
 
 
 @pytest.fixture(scope="module")
-def referee():
+def referee(answer_key, lab_container):
     return Referee()
 
 

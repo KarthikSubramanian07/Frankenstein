@@ -52,13 +52,16 @@ class Run:
         self.cfg = cfg
         self.args = args
         self.referee = make_referee(cfg.referee_url)
+        self.referee.kind  # asks /health: an unreachable referee stops here, before a run directory or a paid call
         if getattr(args, "no_align", False) and hasattr(self.referee, "aligner"):
             self.referee.aligner = None  # ablation: positional feedback only
         self.target = Target(cfg, self.referee)
         cfg.runs_dir.mkdir(parents=True, exist_ok=True)
         self.run_id = args.run_id or new_run_id(cfg.runs_dir)
         self.dir = cfg.runs_dir / self.run_id
-        (self.dir / "recovered").mkdir(parents=True, exist_ok=True)
+        # exist_ok=False: events.jsonl is append-only, so a second run in the same folder would mix two runs.
+        # Only recovered/ has to be new; runs/<id>/types.h may be waiting there from the Cartographer.
+        (self.dir / "recovered").mkdir(parents=True, exist_ok=False)
         self.log = EventLog(self.dir, self.run_id)
         self.usage = Usage()
         self.llm = LLM(cfg, self.usage)
@@ -111,6 +114,13 @@ class Run:
     # ------------------------------------------------------------------ helpers
     def budget_ok(self) -> bool:
         return self.usage.cost_usd < 0.9 * self.args.budget_usd
+
+    def referee_up(self) -> bool:
+        try:
+            self.referee.health()
+            return True
+        except Exception:
+            return False
 
     def select(self) -> list[dict]:
         if self.args.fns:
@@ -248,8 +258,22 @@ class Run:
                               basis=rt.get("basis"), latency_ms=rt.get("latency_ms"), source="asi:one")
             except (json.JSONDecodeError, TypeError):
                 pass
-        tick = threading.Thread(target=self.ticker, daemon=True)
+        tick = threading.Thread(target=self.ticker, name="ticker", daemon=True)
         tick.start()
+        try:
+            self._work(fns)
+        finally:  # also when the work raised: crew.serve runs many jobs in one process
+            self._stop.set()
+            tick.join(timeout=5)
+            if getattr(self, "_director_srv", None):
+                self._director_srv.shutdown()  # release :7112 for the next live run
+                self._director_srv.server_close()
+            self.distill_pool.shutdown(wait=False, cancel_futures=True)
+        self.tick()
+        return self.finish()
+
+    def _work(self, fns: list[dict]) -> None:
+        """Every Digger over the queue, then the Distiller's leftovers and the closing rebuild."""
         self.director = None
         if self.args.director:
             self._start_director()
@@ -304,6 +328,13 @@ class Run:
                         self.log.emit("idiom.judged", "distiller", fn=out.fn, **ch)
                 if out.status == "matched":
                     self.accept(out)
+                if out.error and not self.referee_up():
+                    with qlock:  # nothing can be proven any more: stop paying for attempts, keep what is done
+                        left = len(queue)
+                        queue.clear()
+                    if left:
+                        self.log.emit("narration", "archivist", text=f"The referee is gone. {left} functions left unclaimed.",
+                                      mood="alarmed", speak=False, priority=2, error=out.error)
 
         with ThreadPoolExecutor(max_workers=self.args.diggers, thread_name_prefix="digger") as ex:
             futs = [ex.submit(worker, i) for i in range(self.args.diggers)]
@@ -317,11 +348,6 @@ class Run:
         self.distill_pool.shutdown(wait=True)
         if self.matched and getattr(self.referee, "kind", "") == "lab" and not self.args.no_rebuild:
             self.rebuild()  # the proof at the end of every run: rebuilt ROM, same SHA-1
-        self._stop.set()
-        if getattr(self, "_director_srv", None):
-            self._director_srv.shutdown()  # release :7112 for the next live run
-        self.tick()
-        return self.finish()
 
     def _start_director(self) -> None:
         """POST /heartbeat {"running": [fn ids], "frame_png_b64": "..."} from Lane D's tap; Snap steers every few s."""

@@ -70,7 +70,7 @@ extern struct { int a, b; uint16_t *fb; int *coltop; } data_03001D5C;
 
 
 @pytest.fixture(scope="module")
-def vox():
+def vox(lab_container):
     from lab.referee.core import Referee
     referee = Referee("voxelburg")
     return referee, {v["name"]: k for k, v in referee.names.items()}

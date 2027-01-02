@@ -8,13 +8,14 @@ from __future__ import annotations
 import collections
 import json
 import os
+import threading
 
 import pytest
 
 from crew import run as crew_run
-from crew.referee import MockReferee
+from crew.referee import MockReferee, RefereeError
 
-from .fakes import FakeLLM, CrewPolicy, offline_config, read_events, schema_errors
+from .fakes import FakeLLM, CrewPolicy, ScriptedReferee, check, offline_config, read_events, schema_errors
 
 CREW_EVENTS = {"run.started", "fn.claimed", "attempt.submitted", "verdict", "claim.made", "fn.matched",
                "fn.abandoned", "idiom.learned", "idiom.used", "metric.tick", "narration", "run.finished"}
@@ -112,6 +113,88 @@ def test_label_when_only_the_referee_is_mock(crew, monkeypatch):
     assert schema_errors(r.dir / "metrics.json") == []
 
 
+def test_lab_mock_over_http_is_recorded_as_a_mock(crew, monkeypatch):
+    from http.server import ThreadingHTTPServer
+
+    from lab.referee.__main__ import make_handler
+
+    monkeypatch.setenv("FRANK_MANIFEST", "crew/bench/out/manifest.json")
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(None, True))
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+    crew.cfg.referee_url = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        r, m, _ = crew("--limit", "1", "--diggers", "1", "--library", "off",
+                       policy=lambda messages, model: check("/* MATCH */ int f(void) { return 1; }"))
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert m["matched"] == 1  # the fixture says MATCH to anything that contains the word
+    assert m["referee"] == "mock" and m["fixture"] is True and "(mock referee)" in m["label"]
+    started = read_events(r.dir / "events.jsonl")[0]["payload"]
+    assert started["referee"] == "mock"
+
+
+def test_unreachable_referee_stops_before_the_run_starts(crew, monkeypatch):
+    from crew import referee
+
+    monkeypatch.setattr(referee.time, "sleep", lambda s: None)
+    crew.cfg.referee_url = "http://127.0.0.1:9"
+    with pytest.raises(referee.RefereeError):
+        crew("--limit", "1")
+    assert not crew.cfg.runs_dir.exists()
+
+
+def _policy(messages, model):
+    return check("int f(void) { return 1; }")
+
+
+def _threads():
+    return {t.name for t in threading.enumerate() if any(k in t.name for k in ("ticker", "digger", "distiller"))}
+
+
+def test_one_bad_function_does_not_end_the_run(crew, monkeypatch):
+    bad = []
+
+    class Flaky(ScriptedReferee):
+        def check(self, fn, src):
+            bad.append(fn)
+            if fn == bad[0]:
+                raise RefereeError("referee HTTP 500 on /check")
+            return super().check(fn, src)
+
+    monkeypatch.setattr(crew_run, "make_referee", lambda url: Flaky(default="MATCH"))
+    r, m, _ = crew("--limit", "3", "--diggers", "1", "--library", "off", policy=_policy)
+    assert m["matched"] == 2 and m["fn_total"] == 3
+    ev = read_events(r.dir / "events.jsonl")
+    assert [e["fn"] for e in ev if e["type"] == "fn.abandoned"] == [bad[0]] and ev[-1]["type"] == "run.finished"
+    assert schema_errors(r.dir / "events.jsonl") == []
+
+
+def test_a_dead_referee_stops_the_spending_and_still_writes_metrics(crew, monkeypatch):
+    class Dead(ScriptedReferee):
+        def health(self):
+            if self.checks:
+                raise RefereeError("referee unreachable")
+            return super().health()
+
+        def check(self, fn, src):
+            self.checks.append((fn, src))
+            raise RefereeError("referee unreachable")
+
+    monkeypatch.setattr(crew_run, "make_referee", lambda url: Dead())
+    r, m, fake = crew("--limit", "8", "--diggers", "1", "--library", "off", policy=_policy)
+    assert len(fake.calls) == 1 and m["matched"] == 0
+    assert (r.dir / "metrics.json").exists() and not _threads()
+
+
+def test_a_run_that_raises_leaves_no_threads_behind(crew, monkeypatch):
+    monkeypatch.setattr(crew_run, "make_referee", lambda url: ScriptedReferee(default="MATCH"))
+    monkeypatch.setattr(crew_run.Run, "accept", lambda self, out: 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        crew("--limit", "1", "--diggers", "1", "--library", "off", policy=_policy)
+    assert not _threads()
+
+
 def test_budget_cap_stops_claiming(crew):
     r, m, fake = crew("--limit", "10", "--diggers", "1", "--library", "off", cost=1.0, budget=5.0)
     ev = read_events(r.dir / "events.jsonl")
@@ -151,6 +234,17 @@ def test_live_symlink_switches_atomically(crew):
     assert not (runs / ".live.tmp").exists() and not (runs / ".live.tmp").is_symlink()
     r3, _, _ = crew("--limit", "1", "--diggers", "1", "--library", "off")  # without --live: untouched
     assert r3.run_id == "r03" and os.readlink(live) == "r02"
+
+
+def test_a_finished_run_is_never_appended_to(crew):
+    argv = ("--limit", "1", "--diggers", "1", "--library", "off", "--run-id", "mine")
+    (crew.cfg.runs_dir / "mine").mkdir(parents=True)
+    (crew.cfg.runs_dir / "mine" / "types.h").write_text("")  # the Cartographer may have written this first
+    r, _, _ = crew(*argv)
+    before = (r.dir / "events.jsonl").read_bytes()
+    with pytest.raises(FileExistsError):
+        crew(*argv)
+    assert (r.dir / "events.jsonl").read_bytes() == before
 
 
 def test_run_ids_increment(crew):

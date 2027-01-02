@@ -2,10 +2,12 @@
 
 REFEREE_URL=http://127.0.0.1:7101  -> Lane A's referee (contracts section 4)
 REFEREE_URL=mock                    -> MockReferee: deterministic fake verdicts for wiring and tests only.
+The lab also serves a fixture-backed mock over HTTP (python -m lab.referee mock serve); /health tells them apart.
 Runs against the mock are labelled "mock referee" in run.started and metrics; never present them as results.
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import re
@@ -26,8 +28,6 @@ class RefereeError(RuntimeError):
 
 
 class HttpReferee:
-    kind = "lab"
-
     def __init__(self, url: str, timeout: float = 60):
         self.url = url.rstrip("/")
         self.timeout = timeout
@@ -61,6 +61,11 @@ class HttpReferee:
 
     def health(self) -> dict:
         return self._req("GET", "/health")
+
+    @functools.cached_property
+    def kind(self) -> str:
+        """"lab" or "mock", as the server itself says. RefereeError when it cannot be asked: never assume real."""
+        return "mock" if self.health().get("mock") else "lab"
 
     def check(self, fn: str, src: str) -> dict:
         res = self._req("POST", "/check", {"fn": fn, "src": src})

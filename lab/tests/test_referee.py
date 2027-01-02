@@ -10,7 +10,7 @@ pytestmark = pytest.mark.integration
 
 
 @pytest.fixture(scope="module")
-def referee():
+def referee(answer_key, lab_container):
     return Referee()
 
 

@@ -125,7 +125,7 @@ def test_routes_are_charged_to_the_same_cap(tmp_path, monkeypatch):
     monkeypatch.setattr(snap, "route", fake_route)
     jobs = Jobs(offline_config(tmp_path), mock=False)
     jobs.guard = SpendGuard(max_jobs=3, hourly_usd=5.0)
-    jobs._target = object()
+    jobs.target = object()
     srv = serve(jobs)
     try:
         assert post(srv, "/route", {"query": "the shotgun"})[0] == 200

@@ -32,6 +32,7 @@ ci: ## what GitHub Actions runs: deterministic fixtures, schemas, all offline te
 	$(PY) contracts/make_fixtures.py
 	git diff --exit-code contracts/fixtures
 	$(PY) contracts/validate.py
+	$(PY) -m pytest -q lab/tests
 	$(PY) -m pytest -q contracts/tests crew/tests -m "not live"
 	@if command -v arm-none-eabi-gcc >/dev/null; then $(PY) -m pytest -q crew/bench; else echo "skip crew/bench: no arm-none-eabi-gcc"; fi
 
@@ -39,6 +40,11 @@ ci: ## what GitHub Actions runs: deterministic fixtures, schemas, all offline te
 MODE ?= replay
 RUN ?=
 ARGS ?=
+
+.PHONY: ci-node
+ci-node: ## the Node half of GitHub Actions: Stage and phone player (install, tests, build)
+	cd stage && npm ci --no-audit --no-fund && npm test && npm run build
+	cd creature/phone && npm ci --ignore-scripts --no-audit --no-fund && node --test && npm run prepare:core
 
 .PHONY: up down status preflight rehearse demo-live
 

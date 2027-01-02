@@ -153,7 +153,9 @@ Rebuild method (v1, per audit): drop each recovered function's C into the origin
 
 Lane B runs `python -m crew.serve --port 7111`. Lane A builds against `python -m crew.serve --mock` (or its own fixture-backed fake) until then.
 
-- `POST /jobs {"fn": "fn_08000A1C", "max_usd": 1.5}` → `{"job_id": "j_17", "run_id": "r_asi_01"}` (starts a one-function recovery in its own run dir)
+- `POST /jobs {"fn": "fn_08000A1C", "max_usd": 1.5}` → `{"job_id": "j_17", "run_id": "r_asi_17", "fn": "fn_08000A1C"}` (starts a one-function recovery in its own run dir; `fn` is the function that was started)
+- `POST /jobs {"query": "bring back the face"}` → the same plus `route` (the router's candidates, inferred). `fn` is the first candidate. When no function fits, only the route comes back: no `job_id`, nothing started.
+- `POST /jobs` with an id that is not a `game` function in the manifest → 404 `{"error": …}`; over a spend cap → 429. Neither reserves money.
 - `GET /jobs/{job_id}` → `{"status": "running"|"matched"|"abandoned"|"failed", "attempts": 3, "best_pct": 92.4, "cost_usd": 0.31, "src_path": "runs/r_asi_01/recovered/fn_08000A1C.c"|null, "false_claims": 1}`
 - `GET /status` → `{"live_run_id": "r07", "pct_recovered": 73.8, "matched": 62, "fn_total": 84, "false_claims": 9, "last_build": {"rom_sha1": "…", "identical": true}}`
 - `GET /names/{fn}` → `{"fn": "fn_08000A1C", "name": "update_ship_jump", "inferred": true, "basis": "recovered code + screenshot"}`
@@ -180,7 +182,7 @@ Common envelope:
 | `claim.made` | `{attempt, text}` | Digger asserts it matched (before verification) |
 | `verdict` | `{attempt, status, match_pct, first_diff, lint_ok, claim_was_true: bool\|null}` | Checker's independent result |
 | `fn.matched` | `{attempts, minutes, cost_usd, src_path, lines}` | accepted |
-| `fn.abandoned` | `{attempts, best_pct}` | gave up |
+| `fn.abandoned` | `{attempts, best_pct}` (+ optional `error`) | gave up; `error` when something broke rather than ran out |
 | `idiom.learned` | `{idiom_id, title, applies_when}` | Distiller stored an idiom |
 | `idiom.used` | `{idiom_id}` | retrieved into a Digger prompt |
 | `types.proposed` | `{source: "subq", structs, signatures}` | Cartographer output |

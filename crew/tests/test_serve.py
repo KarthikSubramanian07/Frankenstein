@@ -12,10 +12,12 @@ from http.server import ThreadingHTTPServer
 
 import pytest
 
+from crew import run as crew_run
 from crew.config import ROOT
+from crew.referee import RefereeError
 from crew.serve import Jobs, make_handler
 
-from .fakes import VALIDATORS, offline_config
+from .fakes import VALIDATORS, FakeLLM, ScriptedReferee, check, offline_config
 
 FIX = ROOT / "contracts" / "fixtures"
 
@@ -55,7 +57,7 @@ def server(tmp_path):
 
 def test_mock_job_lifecycle(server):
     code, started = server.req("POST", "/jobs", {"fn": "fn_08000A1C", "max_usd": 1.0})
-    assert code == 200 and started == {"job_id": "j_1", "run_id": "r_asi_01"}
+    assert code == 200 and started == {"job_id": "j_1", "run_id": "r_asi_01", "fn": "fn_08000A1C"}
     code, job = server.req("GET", "/jobs/j_1")
     assert code == 200 and job["status"] == "running" and job["fn"] == "fn_08000A1C"
     assert valid("crew_job", job) == []
@@ -115,7 +117,75 @@ def test_max_usd_is_clamped(tmp_path, monkeypatch):
     assert seen == [5.0, 0.1, 2.5]
 
 
-# ---------------------------------------------------------------- real mode, no server needed
+# ---------------------------------------------------------------- real mode
+@pytest.fixture
+def real(tmp_path, monkeypatch):
+    """Jobs in real mode behind HTTP, with the paid part (the run itself) cut off."""
+    jobs = Jobs(offline_config(tmp_path), mock=False)
+    ran = []
+    monkeypatch.setattr(jobs, "_real_job", lambda job, max_usd: ran.append(job["fn"]))
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(jobs))
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+    yield Client(f"http://127.0.0.1:{srv.server_address[1]}"), jobs, ran
+    srv.shutdown()
+    srv.server_close()
+
+
+def test_ids_that_are_not_game_functions_are_404_and_reserve_nothing(real):
+    client, jobs, ran = real
+    library = next(f["id"] for f in jobs.target.manifest["functions"] if f["scope"] == "library")
+    for fn in ("fn_DEADBEEF", library) * 3:
+        code, err = client.req("POST", "/jobs", {"fn": fn})
+        assert code == 404 and fn in err["error"]
+    assert jobs.guard.spent() == 0 and jobs.jobs == {} and ran == []
+    fn = jobs.target.game_functions()[0]["id"]
+    assert client.req("POST", "/jobs", {"fn": fn}) == (200, {"job_id": "j_1", "run_id": "r_asi_01", "fn": fn})
+
+
+def test_words_job_says_which_function_it_started(real, monkeypatch):
+    client, jobs, _ = real
+    fn = jobs.target.game_functions()[0]["id"]
+    monkeypatch.setattr(jobs, "route", lambda q, k: {"query": q, "fns": [fn], "p": {fn: 0.8}})
+    code, started = client.req("POST", "/jobs", {"query": "bring back the face"})
+    assert code == 200 and started["fn"] == fn and started["route"]["fns"] == [fn]
+
+
+def test_run_ids_continue_after_a_restart(tmp_path):
+    for name in ("r_asi_02", "r_asi_11", "r_asi_x", "r99"):
+        (tmp_path / name).mkdir()
+    started = Jobs(offline_config(tmp_path), mock=True).start("fn_08000A1C", 0.1)
+    assert (started["job_id"], started["run_id"]) == ("j_12", "r_asi_12")
+
+
+def test_a_job_whose_referee_fails_is_failed_not_abandoned(tmp_path, monkeypatch):
+    class Broken(ScriptedReferee):
+        def check(self, fn, src):
+            raise RefereeError("referee HTTP 500 on /check")
+
+    monkeypatch.setattr(crew_run, "make_referee", lambda url: Broken())
+    monkeypatch.setattr(crew_run, "LLM", lambda c, u: FakeLLM(c, u, lambda m, model: check("int f(void) { return 1; }"), cost=0.01))
+    jobs = Jobs(offline_config(tmp_path), mock=False)
+    job = {"job_id": "j_1", "run_id": "r_asi_01", "fn": jobs.target.game_functions()[0]["id"], "status": "running"}
+    jobs.jobs["j_1"] = job
+    jobs.guard.reserve("j_1", 1.2)
+    jobs._real_job(job, 1.0)
+    got = jobs.get("j_1")
+    assert got["status"] == "failed" and "HTTP 500" in got["error"] and jobs.guard.spent() == 0.01
+    assert valid("crew_job", got) == []
+
+
+def test_a_job_that_cannot_set_up_its_run_gives_its_reservation_back(tmp_path):
+    jobs = Jobs(offline_config(tmp_path), mock=False)
+    (tmp_path / "r_asi_01" / "recovered").mkdir(parents=True)  # another process took the id after we started
+    job = jobs.start(jobs.target.game_functions()[0]["id"], 1.0)
+    deadline = time.time() + 5
+    while jobs.guard.running() and time.time() < deadline:
+        time.sleep(0.02)
+    got = jobs.get(job["job_id"])
+    assert got["status"] == "failed" and "r_asi_01" in got["error"] and jobs.guard.spent() == 0
+    assert not (tmp_path / "r_asi_01" / "events.jsonl").exists()
+
+
 def _ev(seq, type_, fn=None, **p):
     return json.dumps({"v": 1, "ts": "2026-11-07T10:00:00.000Z", "run_id": "r07", "seq": seq, "type": type_,
                        "actor": "checker", "fn": fn, "payload": p})

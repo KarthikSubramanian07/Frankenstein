@@ -1,8 +1,12 @@
 """Checker tests: verdict cache, fresh claim verification, fakematch review and the Snap gate."""
 from __future__ import annotations
 
+import threading
+import time
+
 import pytest
 
+from crew import checker
 from crew.checker import Checker
 from crew.events import EventLog
 
@@ -134,3 +138,24 @@ def test_hard_rules_run_before_snap(tmp_path):
     ch = Checker(ScriptedReferee(), EventLog(tmp_path, "t"), snap_review=snap)
     ok, _, _ = ch.review(FN, "", f"int {FN}(void)\n{{\n    volatile int x;\n    return x;\n}}", "", 10)
     assert not ok and snap.calls == []  # no paid call for something the hard rules already caught
+
+
+def test_a_slow_reviewer_is_not_waited_for_and_the_other_still_counts(tmp_path, monkeypatch):
+    monkeypatch.setattr(checker, "REVIEW_TIMEOUT_S", 0.1)
+    release = threading.Event()
+
+    def slow(asm, src, ctx):
+        release.wait(5)
+        return {"fakematch_p": 0.0}
+
+    ch = Checker(ScriptedReferee(), EventLog(tmp_path, "t"), snap_review=slow,
+                 second_review=lambda asm, src: {"fakematch_p": 0.97})
+    t0 = time.monotonic()
+    try:
+        ok, why, ev = ch.review(FN, "asm", PLAIN, "", 10)
+        took = time.monotonic() - t0
+    finally:
+        release.set()
+    assert took < 2
+    assert not ok and "second lab" in why
+    assert ev["snap_error"] == "no answer within 0.1 s" and ch.snap_reviews == 0
