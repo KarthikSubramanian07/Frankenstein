@@ -180,7 +180,7 @@ Common envelope:
 | `claim.made` | `{attempt, text}` | Digger asserts it matched (before verification) |
 | `verdict` | `{attempt, status, match_pct, first_diff, lint_ok, claim_was_true: bool\|null}` | Checker's independent result |
 | `fn.matched` | `{attempts, minutes, cost_usd, src_path, lines}` | accepted |
-| `fn.abandoned` | `{attempts, best_pct}` | gave up |
+| `fn.abandoned` | `{attempts, best_pct}` (+ optional `error`) | gave up; `error` when something broke rather than ran out |
 | `idiom.learned` | `{idiom_id, title, applies_when}` | Distiller stored an idiom |
 | `idiom.used` | `{idiom_id}` | retrieved into a Digger prompt |
 | `types.proposed` | `{source: "subq", structs, signatures}` | Cartographer output |

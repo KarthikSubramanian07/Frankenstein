@@ -233,12 +233,12 @@ The contract 6 fields are `v`, `run_id`, `label`, `split`, `library`, `model`, `
 | Snap triage error | `snap_scores` is empty, and the manifest's difficulty sets order and budgets. |
 | Snap director error | Boosts the most-seen running function (`fallback: "hottest"`). |
 | Snap 429 or 5xx (all ops) | Up to 3 retries with `min(8, 0.5 * 2^n + jitter)` s backoff (1 retry for `decide_next`). |
-| Referee unreachable | 3 tries with 1, 2 and 3 s pauses, then `RefereeError`. The run stops rather than guess a verdict. A ctx-header fetch failure only means an empty header. Run `crew.doctor` first. |
-| Referee HTTP error | `RefereeError` right away; there is no retry on a real answer. |
+| Referee unreachable | 3 tries with 1, 2 and 3 s pauses, then `RefereeError`. A run that cannot reach it does not start. If it dies mid-run, the function ends as `failed`, the queue is dropped rather than guess a verdict, and the run still writes `metrics.json`. A ctx-header fetch failure only means an empty header. Run `crew.doctor` first. |
+| Referee HTTP error | `RefereeError` right away; there is no retry on a real answer. That function ends as `failed`; the run continues. |
 | Rebuild failure | Logged as a narration line ("Rebuild hiccup"); the run continues. |
 | Distiller failure | Swallowed: no idiom and no name for that function. The match stands. |
 | Event listener error | Swallowed, because narration must never break a run. |
-| Atlas unreachable | The library falls back to local JSON at start-up, and `library_backend` says so. |
+| Atlas unreachable | The library falls back to local JSON at start-up, and `library_backend` says so. A write that fails later is printed to stderr and kept in the JSON mirror. |
 | Spend | New work stops at 90% of the run budget, and each function stops at its own dollar cap. |
 | Jobs API job crash | The job's status becomes `failed` with an `error` string. |
 

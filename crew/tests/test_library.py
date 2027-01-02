@@ -86,3 +86,20 @@ def test_mode_on_is_frozen(tmp_path):
 
 def test_empty_library_search(tmp_path):
     assert lib(tmp_path).search("anything") == []
+
+
+def test_atlas_write_failures_do_not_stop_the_run(tmp_path, capsys):
+    class Down:
+        def update_one(self, *a):
+            raise RuntimeError("ServerSelectionTimeoutError")
+
+        insert_one = update_one
+
+    l = lib(tmp_path)
+    l.coll = Down()
+    item = l.add(IDIOM, ACCEPTED, "fn_08000214")
+    assert item and l.add(IDIOM, ACCEPTED, "fn_08000230") is None  # the duplicate bumps `uses`
+    l.record_outcome([item["idiom_id"]], True, 1)
+    saved = json.loads((tmp_path / "idioms.json").read_text())
+    assert [(i["uses"], i["tries"], i["wins"]) for i in saved] == [(1, 1, 1)]
+    assert "kept locally" in capsys.readouterr().err

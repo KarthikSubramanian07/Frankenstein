@@ -9,14 +9,13 @@ import collections
 import json
 import os
 import threading
-import time
 
 import pytest
 
 from crew import run as crew_run
-from crew.referee import MockReferee
+from crew.referee import MockReferee, RefereeError
 
-from .fakes import FakeLLM, CrewPolicy, check, offline_config, read_events, schema_errors
+from .fakes import FakeLLM, CrewPolicy, ScriptedReferee, check, offline_config, read_events, schema_errors
 
 CREW_EVENTS = {"run.started", "fn.claimed", "attempt.submitted", "verdict", "claim.made", "fn.matched",
                "fn.abandoned", "idiom.learned", "idiom.used", "metric.tick", "narration", "run.finished"}
@@ -143,6 +142,57 @@ def test_unreachable_referee_stops_before_the_run_starts(crew, monkeypatch):
     with pytest.raises(referee.RefereeError):
         crew("--limit", "1")
     assert not crew.cfg.runs_dir.exists()
+
+
+def _policy(messages, model):
+    return check("int f(void) { return 1; }")
+
+
+def _threads():
+    return {t.name for t in threading.enumerate() if any(k in t.name for k in ("ticker", "digger", "distiller"))}
+
+
+def test_one_bad_function_does_not_end_the_run(crew, monkeypatch):
+    bad = []
+
+    class Flaky(ScriptedReferee):
+        def check(self, fn, src):
+            bad.append(fn)
+            if fn == bad[0]:
+                raise RefereeError("referee HTTP 500 on /check")
+            return super().check(fn, src)
+
+    monkeypatch.setattr(crew_run, "make_referee", lambda url: Flaky(default="MATCH"))
+    r, m, _ = crew("--limit", "3", "--diggers", "1", "--library", "off", policy=_policy)
+    assert m["matched"] == 2 and m["fn_total"] == 3
+    ev = read_events(r.dir / "events.jsonl")
+    assert [e["fn"] for e in ev if e["type"] == "fn.abandoned"] == [bad[0]] and ev[-1]["type"] == "run.finished"
+    assert schema_errors(r.dir / "events.jsonl") == []
+
+
+def test_a_dead_referee_stops_the_spending_and_still_writes_metrics(crew, monkeypatch):
+    class Dead(ScriptedReferee):
+        def health(self):
+            if self.checks:
+                raise RefereeError("referee unreachable")
+            return super().health()
+
+        def check(self, fn, src):
+            self.checks.append((fn, src))
+            raise RefereeError("referee unreachable")
+
+    monkeypatch.setattr(crew_run, "make_referee", lambda url: Dead())
+    r, m, fake = crew("--limit", "8", "--diggers", "1", "--library", "off", policy=_policy)
+    assert len(fake.calls) == 1 and m["matched"] == 0
+    assert (r.dir / "metrics.json").exists() and not _threads()
+
+
+def test_a_run_that_raises_leaves_no_threads_behind(crew, monkeypatch):
+    monkeypatch.setattr(crew_run, "make_referee", lambda url: ScriptedReferee(default="MATCH"))
+    monkeypatch.setattr(crew_run.Run, "accept", lambda self, out: 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        crew("--limit", "1", "--diggers", "1", "--library", "off", policy=_policy)
+    assert not _threads()
 
 
 def test_budget_cap_stops_claiming(crew):

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 import threading
 from pathlib import Path
 
@@ -76,6 +77,15 @@ class Library:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.write_text(json.dumps([{k: v for k, v in it.items() if k != "_id"} for it in self.items], indent=2))
 
+    def _atlas(self, op: str, *args) -> None:
+        """One write to Atlas. An outage must not stop the run; the JSON mirror still gets the change."""
+        if self.coll is None:
+            return
+        try:
+            getattr(self.coll, op)(*args)
+        except Exception as e:
+            print(f"idiom library: Atlas {op} failed, kept locally ({type(e).__name__})", file=sys.stderr)
+
     ADOPT_MIN, RETIRE_MIN, RETIRE_MARGIN = 3, 4, 0.15
 
     def search(self, query: str, k: int = 5) -> list[dict]:
@@ -121,8 +131,7 @@ class Library:
                     it["status"] = new
                     changes.append({"idiom_id": it["idiom_id"], "status": new, "tries": it["tries"], "wins": it["wins"],
                                     "rate": round(rate, 3), "baseline": round(base, 3), "title": it["title"]})
-                if self.coll is not None:
-                    self.coll.update_one({"idiom_id": it["idiom_id"]}, {"$set": {k: it.get(k) for k in ("tries", "wins", "status")}})
+                self._atlas("update_one", {"idiom_id": it["idiom_id"]}, {"$set": {k: it.get(k) for k in ("tries", "wins", "status")}})
             if self.mode == "learning":
                 self._save()
         return changes
@@ -145,8 +154,7 @@ class Library:
                 u = _tokens(it["title"] + " " + it["applies_when"])
                 if t and len(t & u) / max(1, len(t | u)) > 0.6:
                     it["uses"] = it.get("uses", 0) + 1
-                    if self.coll is not None:
-                        self.coll.update_one({"idiom_id": it["idiom_id"]}, {"$inc": {"uses": 1}})
+                    self._atlas("update_one", {"idiom_id": it["idiom_id"]}, {"$inc": {"uses": 1}})
                     self._save()
                     return None
             item = {"idiom_id": f"idm_{len(self.items) + 1:03d}", "title": idiom["title"][:80],
@@ -154,8 +162,7 @@ class Library:
                     "example": idiom.get("example", "")[:400], "source_fn": source_fn, "uses": 0,
                     "status": "candidate", "tries": 0, "wins": 0}
             self.items.append(item)
-            if self.coll is not None:
-                self.coll.insert_one(dict(item))
+            self._atlas("insert_one", dict(item))
             self._save()
             return item
 
